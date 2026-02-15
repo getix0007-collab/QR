@@ -1,0 +1,172 @@
+import threading, sqlite3, string, random, segno, os, asyncio
+from flask import Flask, render_template_string, request, Response, redirect, url_for
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import Command
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+
+# ================= 1. НАСТРОЙКИ =================
+TOKEN = "8569270418:AAFR7Uh5yCn39-LFIXyhjqVGnhiABmdyKsw"
+DB_NAME = "qrlock_pro.db"
+WEB_USER, WEB_PASS = "admin", "12345"
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher()
+app = Flask(__name__)
+
+
+class CardState(StatesGroup):
+    name = State()
+    phone = State()
+    company = State()
+    email = State()
+    site = State()
+
+
+# ================= 2. БАЗА ДАННЫХ =================
+def init_db():
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS users (user_id TEXT PRIMARY KEY, username TEXT, is_banned INTEGER DEFAULT 0)')
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS logs (user_id TEXT, action TEXT, time DATETIME DEFAULT CURRENT_TIMESTAMP)')
+
+
+def log_event(uid, username, action):
+    with sqlite3.connect(DB_NAME) as conn:
+        un = username or "guest"
+        conn.execute(
+            'INSERT INTO users (user_id, username) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET username=?',
+            (str(uid), un, un))
+        conn.execute('INSERT INTO logs (user_id, action) VALUES (?, ?)', (str(uid), action))
+
+
+def is_banned(uid):
+    with sqlite3.connect(DB_NAME) as conn:
+        res = conn.execute('SELECT is_banned FROM users WHERE user_id = ?', (str(uid),)).fetchone()
+        return res[0] if res else 0
+
+
+# ================= 3. ЛОГИКА БОТА =================
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message):
+    if is_banned(message.from_user.id): return
+    log_event(message.from_user.id, message.from_user.username, "Start")
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="📇 Создать Визитку", callback_data="make_card")
+    kb.button(text="🔐 Сгенерировать Пароль", callback_data="gen_pass")
+    kb.adjust(1)
+    await message.answer("🚀 <b>QRLOCK PRO</b>\nВыберите действие или отправьте текст:", reply_markup=kb.as_markup(),
+                         parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "gen_pass")
+async def gen_pass(call: types.CallbackQuery):
+    p = ''.join(random.choices(string.ascii_letters + string.digits, k=16))
+    await call.message.answer(f"🔐 Ваш пароль:\n<code>{p}</code>", parse_mode="HTML")
+    await call.answer()
+
+
+# --- ЦИКЛ ВИЗИТКИ ---
+@dp.callback_query(F.data == "make_card")
+async def card_1(call: types.CallbackQuery, state: FSMContext):
+    await call.message.answer("📝 Имя и Фамилия:")
+    await state.set_state(CardState.name)
+    await call.answer()
+
+
+@dp.message(CardState.name)
+async def card_2(message: types.Message, state: FSMContext):
+    await state.update_data(n=message.text);
+    await message.answer("📞 Телефон:");
+    await state.set_state(CardState.phone)
+
+
+@dp.message(CardState.phone)
+async def card_3(message: types.Message, state: FSMContext):
+    await state.update_data(p=message.text);
+    await message.answer("🏢 Компания:");
+    await state.set_state(CardState.company)
+
+
+@dp.message(CardState.company)
+async def card_4(message: types.Message, state: FSMContext):
+    await state.update_data(c=message.text);
+    await message.answer("📧 Email:");
+    await state.set_state(CardState.email)
+
+
+@dp.message(CardState.email)
+async def card_5(message: types.Message, state: FSMContext):
+    await state.update_data(e=message.text);
+    await message.answer("🌐 Сайт:");
+    await state.set_state(CardState.site)
+
+
+@dp.message(CardState.site)
+async def card_fin(message: types.Message, state: FSMContext):
+    d = await state.get_data()
+    vcard = f"BEGIN:VCARD\nVERSION:3.0\nFN:{d['n']}\nORG:{d['c']}\nTEL:{d['p']}\nEMAIL:{d['e']}\nURL:{message.text}\nEND:VCARD"
+    path = f"v_{message.from_user.id}.png"
+    segno.make_qr(vcard).save(path, scale=10)
+    await message.answer_photo(types.FSInputFile(path), caption="✅ Визитка готова!")
+    if os.path.exists(path): os.remove(path)
+    await state.clear()
+
+
+@dp.message(F.text)
+async def simple_qr(message: types.Message):
+    if is_banned(message.from_user.id): return
+    path = f"qr_{message.from_user.id}.png"
+    segno.make_qr(message.text).save(path, scale=10)
+    await message.answer_photo(types.FSInputFile(path))
+    if os.path.exists(path): os.remove(path)
+
+
+# ================= 4. ВЕБ-АДМИНКА =================
+
+@app.route('/')
+def admin():
+    auth = request.authorization
+    if not auth or not (auth.username == WEB_USER and auth.password == WEB_PASS):
+        return Response('Auth', 401, {'WWW-Authenticate': 'Basic realm="Admin"'})
+    with sqlite3.connect(DB_NAME) as conn:
+        users = conn.execute('SELECT * FROM users').fetchall()
+
+    return render_template_string("""
+    <body style="background:#121212; color:white; font-family:sans-serif; padding:20px;">
+        <h2>Админ-панель QRLOCK</h2>
+        <table border="1" style="width:100%; border-collapse:collapse;">
+            <tr style="background:#222;"><th>ID</th><th>User</th><th>Status</th><th>Action</th></tr>
+            {% for u in users %}
+            <tr>
+                <td>{{u[0]}}</td><td>@{{u[1]}}</td>
+                <td style="color:{{ 'red' if u[2] else 'lime' }}">{{ 'BANNED' if u[2] else 'ACTIVE' }}</td>
+                <td><a href="/toggle/{{u[0]}}" style="color:orange;">Ban/Unban</a></td>
+            </tr>
+            {% endfor %}
+        </table>
+    </body>""", users=users)
+
+
+@app.route('/toggle/<uid>')
+def toggle(uid):
+    with sqlite3.connect(DB_NAME) as conn:
+        conn.execute('UPDATE users SET is_banned = 1 - is_banned WHERE user_id = ?', (uid,))
+    return redirect(url_for('admin'))
+
+
+# ================= 5. ЗАПУСК =================
+async def main():
+    init_db()
+    # Запуск Flask на порту, который выдает хостинг (или 5000 по дефолту)
+    port = int(os.environ.get("PORT", 5000))
+    threading.Thread(target=lambda: app.run(host='0.0.0.0', port=port, use_reloader=False), daemon=True).start()
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
